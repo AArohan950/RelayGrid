@@ -194,6 +194,16 @@ source .venv/bin/activate
 python -m app.worker.main
 ```
 
+### Run the tests
+
+```bash
+pytest
+```
+
+This runs on SQLite and skips the tests that need PostgreSQL. They cover the
+migration, row locks, and requests at the same time. See
+[CONTRIBUTING.md](CONTRIBUTING.md#tests) for how to run them.
+
 ## Roadmap
 
 - [ ] Worker crash recovery and processing leases.

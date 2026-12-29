@@ -8,3 +8,4 @@ select = ["E4", "E7", "E9", "F"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = ["postgres: needs PostgreSQL, set TEST_DATABASE_URL to run it"]
