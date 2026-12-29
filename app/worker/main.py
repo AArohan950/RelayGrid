@@ -7,11 +7,15 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from uuid import UUID
 
 import httpx
+from opentelemetry.instrumentation.utils import suppress_instrumentation
+from opentelemetry.trace import SpanKind, StatusCode
 from sqlalchemy import or_, select
 
+from app import telemetry
 from app.db.database import SessionLocal
 from app.db.models import DeliveryAttempt, Event
 
@@ -73,7 +77,10 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
     now = now or datetime.now(timezone.utc)
     lease_cutoff = now - timedelta(seconds=PROCESSING_LEASE)
     claimed: list[tuple[UUID, UUID]] = []
-    with SessionLocal() as db, db.begin():
+    traces: list[tuple[str | None, dict[str, str | int]]] = []
+    started = time.time_ns()
+    # The queries belong to no event yet, and most of the time they find none.
+    with suppress_instrumentation(), SessionLocal() as db, db.begin():
         candidates = db.scalars(
             select(Event)
             .where(
@@ -115,11 +122,41 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
             db.add(attempt)
             db.flush()
             claimed.append((event.id, attempt.id))
+            traces.append((event.traceparent, trace_attributes(event)))
 
+    for traceparent, attributes in traces:
+        with telemetry.span(
+            "relaygrid.claim", context=telemetry.parent(traceparent), start_time=started, attributes=attributes
+        ):
+            pass
     return claimed
 
 
+def trace_attributes(event: Event) -> dict[str, str | int]:
+    return {"relaygrid.event.id": str(event.id), "relaygrid.attempt.number": event.attempts}
+
+
 def deliver_event(event_id: UUID, attempt_id: UUID, client: httpx.Client | None = None) -> None:
+    """Attempt one delivery, in the trace of the request that created the event."""
+    with suppress_instrumentation(), SessionLocal() as db:
+        event = db.get(Event, event_id)
+        if event is None or event.status != "processing":
+            return
+        envelope = {"id": str(event.id), "event_type": event.event_type, "payload": event.payload}
+        context, attributes = telemetry.parent(event.traceparent), trace_attributes(event)
+
+    with telemetry.span("relaygrid.deliver", SpanKind.CONSUMER, context=context, attributes=attributes) as span:
+        outcome = send_and_record(envelope, event_id, attempt_id, client)
+        if outcome:
+            span.set_attribute("relaygrid.delivery.outcome", outcome)
+            if outcome != "delivered":
+                span.set_status(StatusCode.ERROR)
+
+
+def send_and_record(
+    envelope: dict[str, Any], event_id: UUID, attempt_id: UUID, client: httpx.Client | None
+) -> str | None:
+    """Returns the status of the attempt, or None if another worker has taken over."""
     owns_client = client is None
     client = client or httpx.Client(timeout=DELIVERY_TIMEOUT, follow_redirects=False)
     started = time.monotonic()
@@ -128,12 +165,6 @@ def deliver_event(event_id: UUID, attempt_id: UUID, client: httpx.Client | None 
     retryable = True
 
     try:
-        with SessionLocal() as db:
-            event = db.get(Event, event_id)
-            if event is None or event.status != "processing":
-                return
-            envelope = {"id": str(event.id), "event_type": event.event_type, "payload": event.payload}
-
         response = client.post(DELIVERY_URL, json=envelope)
         response_status = response.status_code
         if 200 <= response.status_code < 300:
@@ -154,7 +185,7 @@ def deliver_event(event_id: UUID, attempt_id: UUID, client: httpx.Client | None 
         event = db.scalar(select(Event).where(Event.id == event_id).with_for_update())
         attempt = db.get(DeliveryAttempt, attempt_id)
         if event is None or attempt is None or attempt.status != "processing":
-            return
+            return None
         attempt.completed_at = now
         attempt.response_status = response_status
         attempt.error = error
@@ -178,11 +209,13 @@ def deliver_event(event_id: UUID, attempt_id: UUID, client: httpx.Client | None 
             attempt.status = "failed"
             event.status = "failed"
             event.next_attempt_at = None
+        outcome = attempt.status
 
     logger.info(
         "delivery_finished",
         extra={"event_id": str(event_id), "attempt_id": str(attempt_id), "response_status": response_status, "duration_ms": duration_ms, "error": error},
     )
+    return outcome
 
 
 def run_worker() -> None:
@@ -191,6 +224,7 @@ def run_worker() -> None:
         extra={"delivery_url": DELIVERY_URL, "max_attempts": MAX_ATTEMPTS, "concurrency": WORKER_CONCURRENCY},
     )
     with httpx.Client(timeout=DELIVERY_TIMEOUT, follow_redirects=False) as client:
+        telemetry.instrument_client(client)
         with ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="relaygrid-delivery") as pool:
             while not stopping.is_set():
                 claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
@@ -211,6 +245,7 @@ def _request_stop(signum: int, _frame: object) -> None:
 
 
 if __name__ == "__main__":
+    telemetry.start("relaygrid-worker")
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
     run_worker()

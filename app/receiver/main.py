@@ -9,11 +9,14 @@ from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from opentelemetry.instrumentation.utils import suppress_instrumentation
+from opentelemetry.trace import SpanKind
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app import telemetry
 from app.db.database import get_db
 from app.db.models import DeliveryAttempt, Event
 
@@ -40,10 +43,20 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), handlers=[handler])
 logger = logging.getLogger("relaygrid.api")
 MAX_EVENT_PAYLOAD_BYTES = max(1024, int(os.getenv("MAX_EVENT_PAYLOAD_BYTES", str(1024 * 1024))))
 
+telemetry.start("relaygrid-api")
 app = FastAPI(
     title="RelayGrid",
     description="Durable webhook event ingestion and delivery",
     version="0.2.0",
+    telemetry={
+        # An exporter of its own would send every attribute.
+        "auto_configure": False,
+        # Health checks would be most of the traces.
+        "exclude": lambda scope: scope.get("path") in ("/health", "/ready"),
+        "logs": False,
+        "metrics": False,
+        "operation_spans": False,
+    },
 )
 cors_origins = [
     origin.strip()
@@ -150,10 +163,22 @@ def request_id_for(request: Request) -> str:
     return incoming if re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", incoming) else str(uuid4())
 
 
+def save_event(db: Session, event: Event, replay_of: Event | None = None) -> None:
+    """Store the event with the trace that its deliveries will continue."""
+    links = telemetry.links(replay_of.traceparent) if replay_of else []
+    with telemetry.span("relaygrid.accept", SpanKind.PRODUCER, links=links) as span:
+        event.traceparent = telemetry.traceparent()
+        db.add(event)
+        db.commit()
+        db.refresh(event)
+        span.set_attribute("relaygrid.event.id", str(event.id))
+
+
 @app.get("/health")
 def health_check(db: Session = Depends(get_db)):
     try:
-        db.execute(text("SELECT 1"))
+        with suppress_instrumentation():
+            db.execute(text("SELECT 1"))
     except SQLAlchemyError:
         raise HTTPException(status_code=503, detail="Database unavailable") from None
     return {"status": "healthy", "database": "connected"}
@@ -162,7 +187,8 @@ def health_check(db: Session = Depends(get_db)):
 @app.get("/ready")
 def readiness_check(db: Session = Depends(get_db)):
     try:
-        db.execute(text("SELECT processing_started_at FROM events LIMIT 1"))
+        with suppress_instrumentation():
+            db.execute(text("SELECT processing_started_at, traceparent FROM events LIMIT 1"))
     except SQLAlchemyError:
         raise HTTPException(status_code=503, detail="Database schema unavailable") from None
     return {"status": "ready"}
@@ -208,9 +234,7 @@ def create_event(
         request_id=request_id,
     )
     try:
-        db.add(event)
-        db.commit()
-        db.refresh(event)
+        save_event(db, event)
     except IntegrityError:
         db.rollback()
         if idempotency_key:
@@ -327,9 +351,7 @@ def replay_event(
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id
     replay = Event(event_type=original.event_type, payload=original.payload, request_id=request_id)
-    db.add(replay)
-    db.commit()
-    db.refresh(replay)
+    save_event(db, replay, replay_of=original)
     return EventResponse(
         id=replay.id,
         event_type=replay.event_type,

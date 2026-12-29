@@ -2,6 +2,7 @@ import os
 from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
@@ -9,6 +10,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.db import migrate as migrations
 from app.db.database import Base
+from app.receiver import main as receiver
 
 
 @pytest.fixture
@@ -68,3 +70,15 @@ def sqlite(monkeypatch):
 def database(request):
     """Every test with a database runs on both, with the migrated tables on PostgreSQL."""
     return request.getfixturevalue(request.param)
+
+
+@pytest.fixture
+def client(database, monkeypatch):
+    def get_test_db():
+        with database() as db:
+            yield db
+
+    monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
+    monkeypatch.setitem(receiver.app.dependency_overrides, receiver.get_db, get_test_db)
+    with TestClient(receiver.app) as test_client:
+        yield test_client
