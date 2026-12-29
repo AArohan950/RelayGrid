@@ -2,12 +2,44 @@ from uuid import UUID
 
 import pytest
 from fastapi import HTTPException, Response
+from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request
 
 from app.receiver import main as receiver
 from app.db.models import Event
+
+
+@pytest.fixture
+def client(database, monkeypatch):
+    def get_test_db():
+        with database() as db:
+            yield db
+
+    monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
+    monkeypatch.setitem(receiver.app.dependency_overrides, receiver.get_db, get_test_db)
+    with TestClient(receiver.app) as test_client:
+        yield test_client
+
+
+@pytest.mark.parametrize("request_id", ["a", "Z9._:-" + "a" * 58])
+def test_health_preserves_valid_request_id(client, request_id):
+    response = client.get("/health", headers={"X-Request-ID": request_id})
+
+    assert response.status_code == 200
+    assert response.headers.get_list("X-Request-ID") == [request_id]
+
+
+@pytest.mark.parametrize("request_id", [None, "", "bad id", "a" * 65])
+def test_health_generates_missing_or_invalid_request_id(client, request_id):
+    headers = {} if request_id is None else {"X-Request-ID": request_id}
+    response = client.get("/health", headers=headers)
+
+    assert response.status_code == 200
+    generated = response.headers["X-Request-ID"]
+    assert generated != request_id
+    assert UUID(generated).version == 4
 
 
 def request(request_id=None):
@@ -82,20 +114,37 @@ def test_database_unique_key_rolls_back_duplicate_transaction(database):
         assert db.scalar(select(func.count()).select_from(Event)) == 0
 
 
-def test_validation_and_pagination_limits(database):
-    with pytest.raises(Exception):
-        receiver.EventCreate(event_type="", payload={})
-    with pytest.raises(Exception):
-        receiver.EventCreate(event_type="ok", payload={}, other=1)
+def test_pagination_limits(database):
     with database() as db, pytest.raises(HTTPException):
         receiver.list_events(limit=0, offset=0, status=None, event_type=None, db=db, _=None)
 
 
-def test_payload_size_limit_returns_413(monkeypatch):
-    monkeypatch.setattr(receiver, "MAX_EVENT_PAYLOAD_BYTES", 8)
-    with pytest.raises(HTTPException) as error:
-        receiver.EventCreate(event_type="large.payload", payload={"value": "too large"})
-    assert error.value.status_code == 413
+def test_event_rejects_extra_fields_and_returns_request_id(client):
+    response = client.post(
+        "/v1/events",
+        headers={"X-Request-ID": "unexpected-field"},
+        json={"event_type": "ok", "payload": {}, "other": 1},
+    )
+
+    assert response.status_code == 422
+    assert response.headers["X-Request-ID"] == "unexpected-field"
+    assert response.json()["detail"][0]["loc"] == ["body", "other"]
+
+
+@pytest.mark.parametrize(("value", "status"), [("é", 202), ("éa", 413)])
+def test_event_payload_limit_counts_compact_utf8_bytes(client, monkeypatch, value, status):
+    # The compact payload {"x":"é"} occupies exactly ten UTF-8 bytes.
+    monkeypatch.setattr(receiver, "MAX_EVENT_PAYLOAD_BYTES", 10)
+    response = client.post(
+        "/v1/events",
+        headers={"X-Request-ID": "payload-limit"},
+        json={"event_type": "ok", "payload": {"x": value}},
+    )
+
+    assert response.status_code == status
+    assert response.headers.get_list("X-Request-ID") == ["payload-limit"]
+    if status == 202:
+        assert response.json()["request_id"] == "payload-limit"
 
 
 def test_replay_creates_a_new_event(database):
