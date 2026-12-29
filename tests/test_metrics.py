@@ -1,0 +1,183 @@
+import http.client
+import socket
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from prometheus_client import REGISTRY
+
+from app.db.models import DeliveryAttempt, Event
+from app.receiver import main as receiver
+from app.worker import main as worker
+
+
+def sample_value(name: str, labels: dict[str, str] | None = None) -> float:
+    value = REGISTRY.get_sample_value(name, labels or {})
+    return 0.0 if value is None else float(value)
+
+
+@pytest.fixture
+def client(database, monkeypatch):
+    def get_test_db():
+        with database() as db:
+            yield db
+
+    monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    monkeypatch.setitem(receiver.app.dependency_overrides, receiver.get_db, get_test_db)
+    with TestClient(receiver.app) as test_client:
+        yield test_client
+
+
+def test_metrics_endpoint_exposes_prometheus_text_and_respects_toggle(client, monkeypatch):
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert "# HELP relaygrid_events_ingested_total" in response.text
+    assert "# TYPE relaygrid_delivery_attempts_total counter" in response.text
+
+    monkeypatch.setenv("METRICS_ENABLED", "false")
+    disabled = client.get("/metrics")
+    assert disabled.status_code == 404
+
+
+def test_ingestion_and_replay_metrics_track_outcomes_without_high_cardinality(client, monkeypatch):
+    before_accepted = sample_value("relaygrid_events_ingested_total", {"outcome": "accepted"})
+    before_duplicate = sample_value("relaygrid_events_ingested_total", {"outcome": "duplicate"})
+    before_rejected = sample_value("relaygrid_events_ingested_total", {"outcome": "rejected"})
+    before_replayed = sample_value("relaygrid_events_replayed_total", {"outcome": "accepted"})
+    before_req_duration = sample_value(
+        "relaygrid_http_request_duration_seconds_count",
+        {"method": "POST", "route": "/v1/events"},
+    )
+
+    accepted = client.post(
+        "/v1/events",
+        headers={"Idempotency-Key": "idem-secret-1", "X-Request-ID": "req-secret-1"},
+        json={"event_type": "billing.invoice.paid", "payload": {"secret_token": "tok_sensitive_123"}},
+    )
+    assert accepted.status_code == 202
+    event_id = accepted.json()["id"]
+
+    duplicate = client.post(
+        "/v1/events",
+        headers={"Idempotency-Key": "idem-secret-1"},
+        json={"event_type": "billing.invoice.paid", "payload": {"secret_token": "tok_sensitive_123"}},
+    )
+    assert duplicate.status_code == 200
+
+    rejected_schema = client.post("/v1/events", json={"event_type": "bad.event", "payload": {}, "extra": 1})
+    assert rejected_schema.status_code == 422
+
+    monkeypatch.setenv("RELAYGRID_API_KEY", "super-secret-api-key")
+    rejected_auth = client.post("/v1/events", json={"event_type": "unauth.event", "payload": {}})
+    assert rejected_auth.status_code == 401
+    monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
+
+    replayed = client.post(f"/v1/events/{event_id}/replay")
+    assert replayed.status_code == 202
+
+    assert sample_value("relaygrid_events_ingested_total", {"outcome": "accepted"}) == before_accepted + 1
+    assert sample_value("relaygrid_events_ingested_total", {"outcome": "duplicate"}) == before_duplicate + 1
+    assert sample_value("relaygrid_events_ingested_total", {"outcome": "rejected"}) == before_rejected + 2
+    assert sample_value("relaygrid_events_replayed_total", {"outcome": "accepted"}) == before_replayed + 1
+    assert (
+        sample_value(
+            "relaygrid_http_request_duration_seconds_count",
+            {"method": "POST", "route": "/v1/events"},
+        )
+        == before_req_duration + 4
+    )
+
+    metrics_text = client.get("/metrics").text
+    assert 'route="/v1/events/{event_id}/replay"' in metrics_text
+    for forbidden in (event_id, "billing.invoice.paid", "tok_sensitive_123", "idem-secret-1", "req-secret-1", "super-secret-api-key"):
+        assert forbidden not in metrics_text
+
+
+def test_worker_delivery_metrics_distinguish_outcomes_and_latency(database, monkeypatch):
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
+
+    with database() as db:
+        ok_event = Event(event_type="test.ok", payload={"n": 1})
+        retry_event = Event(event_type="test.retry", payload={"n": 2})
+        fail_event = Event(event_type="test.fail", payload={"n": 3})
+        db.add_all([ok_event, retry_event, fail_event])
+        db.commit()
+        ids = (ok_event.id, retry_event.id, fail_event.id)
+
+    before_claimed = sample_value("relaygrid_worker_events_claimed_total", {"claim_type": "fresh"})
+    before_delivered = sample_value("relaygrid_delivery_attempts_total", {"outcome": "delivered"})
+    before_retry = sample_value("relaygrid_delivery_attempts_total", {"outcome": "retry_scheduled"})
+    before_failed = sample_value("relaygrid_delivery_attempts_total", {"outcome": "failed"})
+    before_delivered_dur = sample_value("relaygrid_delivery_duration_seconds_count", {"outcome": "delivered"})
+
+    claimed = worker.claim_events(batch_size=10)
+    assert len(claimed) == 3
+    assert sample_value("relaygrid_worker_events_claimed_total", {"claim_type": "fresh"}) == before_claimed + 3
+
+    by_event = dict(claimed)
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(204))) as client:
+        worker.deliver_event(ids[0], by_event[ids[0]], client=client)
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(503))) as client:
+        worker.deliver_event(ids[1], by_event[ids[1]], client=client)
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(400))) as client:
+        worker.deliver_event(ids[2], by_event[ids[2]], client=client)
+
+    assert sample_value("relaygrid_delivery_attempts_total", {"outcome": "delivered"}) == before_delivered + 1
+    assert sample_value("relaygrid_delivery_attempts_total", {"outcome": "retry_scheduled"}) == before_retry + 1
+    assert sample_value("relaygrid_delivery_attempts_total", {"outcome": "failed"}) == before_failed + 1
+    assert sample_value("relaygrid_delivery_duration_seconds_count", {"outcome": "delivered"}) == before_delivered_dur + 1
+
+
+def test_worker_lease_reclaim_records_interrupted_and_reclaimed_metrics(database, monkeypatch):
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    monkeypatch.setattr(worker, "PROCESSING_LEASE", 5)
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
+
+    with database() as db:
+        stale = Event(
+            event_type="test.stale",
+            payload={},
+            status="processing",
+            attempts=1,
+            processing_started_at=datetime.now(timezone.utc) - timedelta(seconds=10),
+        )
+        db.add(stale)
+        db.flush()
+        db.add(DeliveryAttempt(event_id=stale.id, attempt_number=1, status="processing"))
+        db.commit()
+
+    before_interrupted = sample_value("relaygrid_delivery_attempts_total", {"outcome": "interrupted"})
+    before_reclaimed = sample_value("relaygrid_worker_events_claimed_total", {"claim_type": "reclaimed"})
+
+    claimed = worker.claim_events()
+    assert len(claimed) == 1
+    assert sample_value("relaygrid_delivery_attempts_total", {"outcome": "interrupted"}) == before_interrupted + 1
+    assert sample_value("relaygrid_worker_events_claimed_total", {"claim_type": "reclaimed"}) == before_reclaimed + 1
+
+
+def test_worker_metrics_server_serves_and_stops_cleanly(monkeypatch):
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    assert worker.start_worker_metrics_server(port=0) is None
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+
+    server = worker.start_worker_metrics_server(port=free_port, addr="127.0.0.1")
+    assert server is not None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", free_port, timeout=2)
+        conn.request("GET", "/metrics")
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8")
+        conn.close()
+        assert resp.status == 200
+        assert "relaygrid_delivery_attempts_total" in body
+    finally:
+        server.shutdown()
+        server.server_close()

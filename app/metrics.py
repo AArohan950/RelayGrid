@@ -1,0 +1,65 @@
+import os
+
+from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Histogram, generate_latest
+
+DISABLED_VALUES = {"0", "false", "no", "off"}
+
+
+def metrics_enabled() -> bool:
+    """Return whether Prometheus metrics collection and exposition are enabled."""
+    return os.getenv("METRICS_ENABLED", "true").strip().lower() not in DISABLED_VALUES
+
+
+EVENTS_INGESTED_TOTAL = Counter(
+    "relaygrid_events_ingested_total",
+    "Total number of event ingestion requests by outcome.",
+    labelnames=("outcome",),
+)
+
+EVENTS_REPLAYED_TOTAL = Counter(
+    "relaygrid_events_replayed_total",
+    "Total number of event replay requests by outcome.",
+    labelnames=("outcome",),
+)
+
+HTTP_REQUESTS_TOTAL = Counter(
+    "relaygrid_http_requests_total",
+    "Total number of HTTP requests handled by the API.",
+    labelnames=("method", "route", "status_code"),
+)
+
+HTTP_REQUEST_DURATION_SECONDS = Histogram(
+    "relaygrid_http_request_duration_seconds",
+    "HTTP request latency in seconds.",
+    labelnames=("method", "route"),
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+)
+
+WORKER_EVENTS_CLAIMED_TOTAL = Counter(
+    "relaygrid_worker_events_claimed_total",
+    "Total number of events claimed by the worker for delivery.",
+    labelnames=("claim_type",),
+)
+
+DELIVERY_ATTEMPTS_TOTAL = Counter(
+    "relaygrid_delivery_attempts_total",
+    "Total number of webhook delivery attempts by outcome.",
+    labelnames=("outcome",),
+)
+
+DELIVERY_DURATION_SECONDS = Histogram(
+    "relaygrid_delivery_duration_seconds",
+    "Outbound webhook delivery attempt duration in seconds.",
+    labelnames=("outcome",),
+    buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
+)
+
+WORKER_POLL_ERRORS_TOTAL = Counter(
+    "relaygrid_worker_poll_errors_total",
+    "Total number of unexpected errors in the worker delivery loop.",
+)
+
+
+def render_metrics() -> tuple[bytes, str]:
+    """Render the current Prometheus metrics payload and content type."""
+    return generate_latest(REGISTRY), CONTENT_TYPE_LATEST

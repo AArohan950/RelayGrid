@@ -397,6 +397,46 @@ new event does not reuse the original event's idempotency key, and the
 original event is left unchanged. An unknown id returns `404` with
 `{"detail": "Event not found"}`.
 
+## Observability and Metrics
+
+RelayGrid exposes Prometheus-compatible text metrics (`text/plain; version=0.0.4`) from both processes so operators can monitor ingestion, HTTP latency, and webhook delivery without adding high-cardinality labels.
+
+### Scrape Targets
+
+| Process | Default Local URL | Container Address | Configuration |
+|---|---|---|---|
+| API (`app.receiver.main`) | `http://127.0.0.1:8001/metrics` | `http://api:8000/metrics` | `METRICS_ENABLED` (`true` by default; `false` returns `404`) |
+| Worker (`app.worker.main`) | `http://127.0.0.1:9000/metrics` | `http://worker:9000/metrics` | `METRICS_ENABLED`, `WORKER_METRICS_HOST` (`127.0.0.1` local, `0.0.0.0` in Compose), `WORKER_METRICS_PORT` (`9000` by default; `0` disables the server) |
+
+`/metrics` is unauthenticated like `/health` and `/ready` so Prometheus can scrape it directly.
+
+Example `prometheus.yml` scrape configuration:
+
+```yaml
+scrape_configs:
+  - job_name: relaygrid-api
+    static_configs:
+      - targets: ["127.0.0.1:8001"] # or ["api:8000"] inside Docker Compose
+  - job_name: relaygrid-worker
+    static_configs:
+      - targets: ["127.0.0.1:9000"] # or ["worker:9000"] inside Docker Compose
+```
+
+### Exposed Metrics
+
+All labels are strictly bounded. Event IDs, request IDs, destination URLs, payloads, and `event_type` values are never emitted as labels.
+
+| Metric | Type | Unit | Labels | Description |
+|---|---|---|---|---|
+| `relaygrid_events_ingested_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `rejected`, `error`) | Event ingestion requests by outcome |
+| `relaygrid_events_replayed_total` | Counter | events | `outcome` (`accepted`, `not_found`) | Event replay requests by outcome |
+| `relaygrid_http_requests_total` | Counter | requests | `method`, `route`, `status_code` | Total API HTTP requests using FastAPI route templates (`unmatched` for unknown paths) |
+| `relaygrid_http_request_duration_seconds` | Histogram | seconds | `method`, `route` | API HTTP request latency |
+| `relaygrid_worker_events_claimed_total` | Counter | events | `claim_type` (`fresh`, `reclaimed`) | Events claimed by the worker for delivery |
+| `relaygrid_delivery_attempts_total` | Counter | attempts | `outcome` (`delivered`, `retry_scheduled`, `failed`, `interrupted`) | Delivery attempts by outcome |
+| `relaygrid_delivery_duration_seconds` | Histogram | seconds | `outcome` (`delivered`, `retry_scheduled`, `failed`) | Outbound webhook delivery latency |
+| `relaygrid_worker_poll_errors_total` | Counter | errors | — | Unexpected exceptions in the worker delivery loop |
+
 ## Getting Started
 
 ### Prerequisites

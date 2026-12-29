@@ -10,10 +10,18 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 import httpx
+from prometheus_client import start_http_server
 from sqlalchemy import or_, select
 
 from app.db.database import SessionLocal
 from app.db.models import DeliveryAttempt, Event
+from app.metrics import (
+    DELIVERY_ATTEMPTS_TOTAL,
+    DELIVERY_DURATION_SECONDS,
+    WORKER_EVENTS_CLAIMED_TOTAL,
+    WORKER_POLL_ERRORS_TOTAL,
+    metrics_enabled,
+)
 
 
 DELIVERY_URL = os.getenv("DELIVERY_URL", "http://127.0.0.1:8001/webhooks/test")
@@ -25,6 +33,8 @@ DELIVERY_TIMEOUT = max(0.1, float(os.getenv("DELIVERY_TIMEOUT_SECONDS", "10")))
 PROCESSING_LEASE = max(DELIVERY_TIMEOUT + 1, float(os.getenv("PROCESSING_LEASE_SECONDS", "60")))
 BACKOFF_BASE = max(0.1, float(os.getenv("RETRY_BACKOFF_BASE_SECONDS", "2")))
 BACKOFF_MAX = max(BACKOFF_BASE, float(os.getenv("RETRY_BACKOFF_MAX_SECONDS", "300")))
+WORKER_METRICS_HOST = os.getenv("WORKER_METRICS_HOST", "127.0.0.1")
+WORKER_METRICS_PORT = max(0, int(os.getenv("WORKER_METRICS_PORT", "9000")))
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
@@ -44,6 +54,8 @@ class JsonFormatter(logging.Formatter):
             "max_attempts",
             "concurrency",
             "signal",
+            "metrics_host",
+            "metrics_port",
         ):
             if hasattr(record, key):
                 data[key] = getattr(record, key)
@@ -89,7 +101,8 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
         ).all()
 
         for event in candidates:
-            if event.status == "processing":
+            is_reclaimed = event.status == "processing"
+            if is_reclaimed:
                 previous = db.scalar(
                     select(DeliveryAttempt)
                     .where(DeliveryAttempt.event_id == event.id, DeliveryAttempt.status == "processing")
@@ -101,11 +114,15 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
                     previous.error = "Worker lease expired before attempt completed"
                     previous.completed_at = now
                     previous.duration_ms = max(0, int((now - aware_utc(previous.started_at)).total_seconds() * 1000))
+                    if metrics_enabled():
+                        DELIVERY_ATTEMPTS_TOTAL.labels(outcome="interrupted").inc()
 
             if event.attempts >= MAX_ATTEMPTS:
                 event.status = "failed"
                 event.last_error = event.last_error or "Maximum delivery attempts exhausted after worker interruption"
                 event.processing_started_at = None
+                if metrics_enabled():
+                    DELIVERY_ATTEMPTS_TOTAL.labels(outcome="failed").inc()
                 continue
 
             event.attempts += 1
@@ -115,6 +132,10 @@ def claim_events(now: datetime | None = None, batch_size: int | None = None) -> 
             db.add(attempt)
             db.flush()
             claimed.append((event.id, attempt.id))
+            if metrics_enabled():
+                WORKER_EVENTS_CLAIMED_TOTAL.labels(
+                    claim_type="reclaimed" if is_reclaimed else "fresh"
+                ).inc()
 
     return claimed
 
@@ -148,8 +169,10 @@ def deliver_event(event_id: UUID, attempt_id: UUID, client: httpx.Client | None 
         if owns_client:
             client.close()
 
-    duration_ms = max(0, int((time.monotonic() - started) * 1000))
+    elapsed_seconds = max(0.0, time.monotonic() - started)
+    duration_ms = max(0, int(elapsed_seconds * 1000))
     now = datetime.now(timezone.utc)
+    outcome: str | None = None
     with SessionLocal() as db, db.begin():
         event = db.scalar(select(Event).where(Event.id == event_id).with_for_update())
         attempt = db.get(DeliveryAttempt, attempt_id)
@@ -163,11 +186,13 @@ def deliver_event(event_id: UUID, attempt_id: UUID, client: httpx.Client | None 
         event.last_error = error
 
         if error is None:
+            outcome = "delivered"
             attempt.status = "delivered"
             event.status = "delivered"
             event.delivered_at = now
             event.next_attempt_at = None
         elif retryable and event.attempts < MAX_ATTEMPTS:
+            outcome = "retry_scheduled"
             delay = retry_delay(event.attempts)
             retry_at = now + timedelta(seconds=delay)
             attempt.status = "retry_scheduled"
@@ -175,9 +200,14 @@ def deliver_event(event_id: UUID, attempt_id: UUID, client: httpx.Client | None 
             event.status = "retry_scheduled"
             event.next_attempt_at = retry_at
         else:
+            outcome = "failed"
             attempt.status = "failed"
             event.status = "failed"
             event.next_attempt_at = None
+
+    if outcome is not None and metrics_enabled():
+        DELIVERY_ATTEMPTS_TOTAL.labels(outcome=outcome).inc()
+        DELIVERY_DURATION_SECONDS.labels(outcome=outcome).observe(elapsed_seconds)
 
     logger.info(
         "delivery_finished",
@@ -185,23 +215,42 @@ def deliver_event(event_id: UUID, attempt_id: UUID, client: httpx.Client | None 
     )
 
 
+def start_worker_metrics_server(port: int | None = None, addr: str | None = None):
+    """Start the worker Prometheus HTTP server when enabled and port > 0."""
+    target_port = WORKER_METRICS_PORT if port is None else port
+    target_addr = WORKER_METRICS_HOST if addr is None else addr
+    if not metrics_enabled() or target_port <= 0:
+        return None
+    server, _thread = start_http_server(target_port, addr=target_addr)
+    logger.info("worker_metrics_started", extra={"metrics_host": target_addr, "metrics_port": target_port})
+    return server
+
+
 def run_worker() -> None:
     logger.info(
         "worker_started",
         extra={"delivery_url": DELIVERY_URL, "max_attempts": MAX_ATTEMPTS, "concurrency": WORKER_CONCURRENCY},
     )
-    with httpx.Client(timeout=DELIVERY_TIMEOUT, follow_redirects=False) as client:
-        with ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="relaygrid-delivery") as pool:
-            while not stopping.is_set():
-                claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
-                futures = [pool.submit(deliver_event, event_id, attempt_id, client) for event_id, attempt_id in claimed]
-                for future in as_completed(futures):
-                    try:
-                        future.result()
-                    except Exception:
-                        logger.exception("delivery_worker_error")
-                if not claimed:
-                    stopping.wait(POLL_INTERVAL)
+    metrics_server = start_worker_metrics_server()
+    try:
+        with httpx.Client(timeout=DELIVERY_TIMEOUT, follow_redirects=False) as client:
+            with ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="relaygrid-delivery") as pool:
+                while not stopping.is_set():
+                    claimed = claim_events(batch_size=min(BATCH_SIZE, WORKER_CONCURRENCY))
+                    futures = [pool.submit(deliver_event, event_id, attempt_id, client) for event_id, attempt_id in claimed]
+                    for future in as_completed(futures):
+                        try:
+                            future.result()
+                        except Exception:
+                            if metrics_enabled():
+                                WORKER_POLL_ERRORS_TOTAL.inc()
+                            logger.exception("delivery_worker_error")
+                    if not claimed:
+                        stopping.wait(POLL_INTERVAL)
+    finally:
+        if metrics_server is not None:
+            metrics_server.shutdown()
+            metrics_server.server_close()
     logger.info("worker_stopped")
 
 

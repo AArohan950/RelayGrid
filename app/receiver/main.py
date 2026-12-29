@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -16,6 +17,14 @@ from sqlalchemy.orm import Session
 
 from app.db.database import get_db
 from app.db.models import DeliveryAttempt, Event
+from app.metrics import (
+    EVENTS_INGESTED_TOTAL,
+    EVENTS_REPLAYED_TOTAL,
+    HTTP_REQUESTS_TOTAL,
+    HTTP_REQUEST_DURATION_SECONDS,
+    metrics_enabled,
+    render_metrics,
+)
 
 
 class JsonFormatter(logging.Formatter):
@@ -76,6 +85,54 @@ class RequestIdMiddleware:
 
 
 app.add_middleware(RequestIdMiddleware)
+
+
+class MetricsMiddleware:
+    def __init__(self, application):
+        self.application = application
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not metrics_enabled():
+            await self.application(scope, receive, send)
+            return
+        started = time.monotonic()
+        status_code = 500
+        method = scope.get("method", "UNKNOWN")
+
+        async def send_with_status(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+            await send(message)
+
+        try:
+            await self.application(scope, receive, send_with_status)
+        finally:
+            route = scope.get("route")
+            route_path = getattr(route, "path", None) or "unmatched"
+            duration = max(0.0, time.monotonic() - started)
+            HTTP_REQUESTS_TOTAL.labels(
+                method=method,
+                route=route_path,
+                status_code=str(status_code),
+            ).inc()
+            HTTP_REQUEST_DURATION_SECONDS.labels(
+                method=method,
+                route=route_path,
+            ).observe(duration)
+            state = scope.get("state", {})
+            if (
+                method == "POST"
+                and route_path == "/v1/events"
+                and not state.get("ingestion_metric_recorded")
+            ):
+                if 400 <= status_code < 500:
+                    EVENTS_INGESTED_TOTAL.labels(outcome="rejected").inc()
+                elif status_code >= 500:
+                    EVENTS_INGESTED_TOTAL.labels(outcome="error").inc()
+
+
+app.add_middleware(MetricsMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
@@ -168,6 +225,14 @@ def readiness_check(db: Session = Depends(get_db)):
     return {"status": "ready"}
 
 
+@app.get("/metrics")
+def metrics_endpoint():
+    if not metrics_enabled():
+        raise HTTPException(status_code=404, detail="Metrics disabled")
+    payload, content_type = render_metrics()
+    return Response(content=payload, media_type=content_type)
+
+
 @app.post("/v1/events", response_model=EventResponse, status_code=202)
 def create_event(
     event_data: EventCreate,
@@ -191,14 +256,21 @@ def create_event(
             request_id=value.request_id,
         )
 
+    def record_ingestion(outcome: str) -> None:
+        request.state.ingestion_metric_recorded = True
+        if metrics_enabled():
+            EVENTS_INGESTED_TOTAL.labels(outcome=outcome).inc()
+
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id
     if idempotency_key is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,255}", idempotency_key):
+        record_ingestion("rejected")
         raise HTTPException(status_code=422, detail="Invalid Idempotency-Key")
     if idempotency_key:
         existing = db.scalar(select(Event).where(Event.idempotency_key == idempotency_key))
         if existing:
             response.status_code = 200
+            record_ingestion("duplicate")
             return schema(existing)
 
     event = Event(
@@ -217,14 +289,18 @@ def create_event(
             existing = db.scalar(select(Event).where(Event.idempotency_key == idempotency_key))
             if existing:
                 response.status_code = 200
+                record_ingestion("duplicate")
                 return schema(existing)
+        record_ingestion("error")
         logger.exception("event_persist_failed", extra={"fields": {"request_id": request_id}})
         raise HTTPException(status_code=500, detail="Failed to persist event") from None
     except SQLAlchemyError:
         db.rollback()
+        record_ingestion("error")
         logger.exception("event_persist_failed", extra={"fields": {"request_id": request_id}})
         raise HTTPException(status_code=500, detail="Failed to persist event") from None
 
+    record_ingestion("accepted")
     logger.info("event_accepted", extra={"fields": {"event_id": str(event.id), "request_id": request_id}})
     return schema(event)
 
@@ -323,6 +399,8 @@ def replay_event(
 ):
     original = db.get(Event, event_id)
     if original is None:
+        if metrics_enabled():
+            EVENTS_REPLAYED_TOTAL.labels(outcome="not_found").inc()
         raise HTTPException(status_code=404, detail="Event not found")
     request_id = request_id_for(request)
     response.headers["X-Request-ID"] = request_id
@@ -330,6 +408,8 @@ def replay_event(
     db.add(replay)
     db.commit()
     db.refresh(replay)
+    if metrics_enabled():
+        EVENTS_REPLAYED_TOTAL.labels(outcome="accepted").inc()
     return EventResponse(
         id=replay.id,
         event_type=replay.event_type,
