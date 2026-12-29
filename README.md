@@ -126,6 +126,145 @@ production identity system are not implemented. Configure browser origins with
 Ingestion rejects event payloads larger than `MAX_EVENT_PAYLOAD_BYTES`
 (default 1 MiB).
 
+### Response and error examples
+
+The examples below use the local API address (`http://127.0.0.1:8001`). Add
+`-H "X-API-Key: <your-key>"` to `/v1` requests only when `RELAYGRID_API_KEY`
+is configured; when it is not set, no API key is required. Every response
+carries an `X-Request-ID` header: a valid `X-Request-ID` you send (1-64
+letters, digits, `.`, `_`, `:` or `-`) is echoed back, otherwise the API
+generates one. For event creation and replay, the same value is stored on
+the event and returned as `request_id`.
+
+Create an event:
+
+```bash
+curl -i -X POST http://127.0.0.1:8001/v1/events \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: payment-pay_123" \
+  -H "X-Request-ID: checkout-req-1" \
+  -d '{"event_type":"payment.succeeded","payload":{"payment_id":"pay_123","amount":500,"currency":"INR"}}'
+```
+
+A newly persisted event returns `202 Accepted` with an `X-Request-ID`
+response header and a body like:
+
+```json
+{
+  "id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+  "event_type": "payment.succeeded",
+  "payload": {
+    "payment_id": "pay_123",
+    "amount": 500,
+    "currency": "INR"
+  },
+  "status": "pending",
+  "attempts": 0,
+  "created_at": "2026-12-29T03:00:00Z",
+  "delivered_at": null,
+  "next_attempt_at": null,
+  "last_error": null,
+  "request_id": "checkout-req-1"
+}
+```
+
+`status` starts as `pending` and can later become `processing`, `delivered`,
+`retry_scheduled` or `failed` as the worker delivers the event.
+
+#### Idempotent retry
+
+`Idempotency-Key` is optional. When you send one (1-255 letters, digits,
+`.`, `_`, `:` or `-`), repeating the request with the same key does not
+create a second event: the API returns `200 OK` with the original event,
+including its original `id` and `request_id`, even if the repeated body
+differs. Use a stable key per logical event so client retries are safe. A
+malformed key is rejected with `422` and:
+
+```json
+{
+  "detail": "Invalid Idempotency-Key"
+}
+```
+
+#### Authentication and validation errors
+
+When `RELAYGRID_API_KEY` is set, a missing or wrong `X-API-Key` returns
+`401` with:
+
+```json
+{
+  "detail": "Invalid or missing API key"
+}
+```
+
+A body that fails validation, for example a missing `payload`, returns
+`422` with FastAPI's field-level detail:
+
+```json
+{
+  "detail": [
+    {
+      "type": "missing",
+      "loc": ["body", "payload"],
+      "msg": "Field required",
+      "input": {"event_type": "payment.succeeded"}
+    }
+  ]
+}
+```
+
+An event payload larger than `MAX_EVENT_PAYLOAD_BYTES` returns `413` with
+`{"detail": "Event payload exceeds configured size limit"}`.
+
+#### Inspect an event and its attempts
+
+```bash
+curl http://127.0.0.1:8001/v1/events/3fa85f64-5717-4562-b3fc-2c963f66afa6
+curl http://127.0.0.1:8001/v1/events/3fa85f64-5717-4562-b3fc-2c963f66afa6/attempts
+```
+
+`GET /v1/events/{event_id}` returns `200` with the same event shape as
+creation, reflecting the current `status`, `attempts`, `delivered_at`,
+`next_attempt_at` and `last_error`. An unknown id returns `404` with
+`{"detail": "Event not found"}`.
+
+`GET /v1/events/{event_id}/attempts` returns `200` with a JSON array of
+delivery attempts in attempt order (an empty array before the first
+attempt), for example after one failed delivery that will be retried:
+
+```json
+[
+  {
+    "id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+    "attempt_number": 1,
+    "status": "retry_scheduled",
+    "started_at": "2026-12-29T03:00:05Z",
+    "completed_at": "2026-12-29T03:00:06Z",
+    "response_status": 503,
+    "error": "Destination returned HTTP 503",
+    "duration_ms": 812,
+    "next_retry_at": "2026-12-29T03:01:06Z"
+  }
+]
+```
+
+Attempt `status` is one of `processing`, `delivered`, `retry_scheduled`,
+`failed` or `interrupted`; `response_status`, `error`, `duration_ms` and
+`next_retry_at` are `null` when they do not apply.
+
+#### Replay an event
+
+```bash
+curl -i -X POST http://127.0.0.1:8001/v1/events/3fa85f64-5717-4562-b3fc-2c963f66afa6/replay
+```
+
+Replay returns `202 Accepted` with a **new** event: a different `id`, the
+original `event_type` and `payload`, `status` `pending`, `attempts` `0`,
+and a fresh `request_id` (also returned in the `X-Request-ID` header). The
+new event does not reuse the original event's idempotency key, and the
+original event is left unchanged. An unknown id returns `404` with
+`{"detail": "Event not found"}`.
+
 ## Getting Started
 
 ### Prerequisites
