@@ -105,6 +105,138 @@ Example request:
 
 Returns API and database connectivity status.
 
+### Example responses and errors
+
+All examples target a local API instance running on `http://127.0.0.1:8001`.
+Include `-H "X-API-Key: <your-api-key>"` only when `RELAYGRID_API_KEY` is configured.
+Responses include an `X-Request-ID` header (echoing a valid incoming `X-Request-ID` or generating a new UUID).
+
+#### Create an event (`POST /v1/events`)
+
+```bash
+curl -i -X POST http://127.0.0.1:8001/v1/events \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: pay-123-attempt-1" \
+  -H "X-Request-ID: req-001" \
+  -d '{"event_type":"payment.succeeded","payload":{"payment_id":"pay_123","amount":500,"currency":"INR"}}'
+```
+
+First request returns `202 Accepted` with header `X-Request-ID: req-001`:
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "event_type": "payment.succeeded",
+  "payload": {
+    "payment_id": "pay_123",
+    "amount": 500,
+    "currency": "INR"
+  },
+  "status": "pending",
+  "attempts": 0,
+  "created_at": "2026-12-29T05:00:00Z",
+  "delivered_at": null,
+  "next_attempt_at": null,
+  "last_error": null,
+  "request_id": "req-001"
+}
+```
+
+#### Idempotent retry (`POST /v1/events`)
+
+Repeating the same `Idempotency-Key` (valid format: `[A-Za-z0-9._:-]{1,255}`) returns `200 OK` with the original stored event instead of creating a duplicate:
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "event_type": "payment.succeeded",
+  "payload": {
+    "payment_id": "pay_123",
+    "amount": 500,
+    "currency": "INR"
+  },
+  "status": "pending",
+  "attempts": 0,
+  "created_at": "2026-12-29T05:00:00Z",
+  "delivered_at": null,
+  "next_attempt_at": null,
+  "last_error": null,
+  "request_id": "req-001"
+}
+```
+
+#### Delivery attempts (`GET /v1/events/{event_id}/attempts`)
+
+```bash
+curl -s http://127.0.0.1:8001/v1/events/550e8400-e29b-41d4-a716-446655440000/attempts
+```
+
+Returns `200 OK` with an array of `AttemptResponse` records ordered by `attempt_number`:
+
+```json
+[
+  {
+    "id": "7b2f1c9a-3e4d-4a5b-8c6d-1e2f3a4b5c6d",
+    "attempt_number": 1,
+    "status": "succeeded",
+    "started_at": "2026-12-29T05:00:01Z",
+    "completed_at": "2026-12-29T05:00:01.142000Z",
+    "response_status": 200,
+    "error": null,
+    "duration_ms": 142,
+    "next_retry_at": null
+  }
+]
+```
+
+#### Replay an event (`POST /v1/events/{event_id}/replay`)
+
+Replay creates a **new** event with a new `id` and `request_id` using the original `event_type` and `payload`. It does **not** reuse the original `Idempotency-Key`.
+
+```bash
+curl -i -X POST http://127.0.0.1:8001/v1/events/550e8400-e29b-41d4-a716-446655440000/replay
+```
+
+Returns `202 Accepted` with the newly created `EventResponse`:
+
+```json
+{
+  "id": "9f1c2e3d-4a5b-4c6d-8e7f-0a1b2c3d4e5f",
+  "event_type": "payment.succeeded",
+  "payload": {
+    "payment_id": "pay_123",
+    "amount": 500,
+    "currency": "INR"
+  },
+  "status": "pending",
+  "attempts": 0,
+  "created_at": "2026-12-29T05:05:00Z",
+  "delivered_at": null,
+  "next_attempt_at": null,
+  "last_error": null,
+  "request_id": "8c3e1b2a-4d5f-4a6b-9c8d-7e6f5a4b3c2d"
+}
+```
+
+#### Common error responses
+
+- **`401 Unauthorized`** — missing or invalid `X-API-Key` when `RELAYGRID_API_KEY` is set:
+  ```json
+  { "detail": "Invalid or missing API key" }
+  ```
+- **`422 Unprocessable Entity`** — invalid `Idempotency-Key` format:
+  ```json
+  { "detail": "Invalid Idempotency-Key" }
+  ```
+- **`404 Not Found`** — unknown `event_id` on inspection, attempts, or replay:
+  ```json
+  { "detail": "Event not found" }
+  ```
+- **`413 Payload Too Large`** — serialized payload exceeds `MAX_EVENT_PAYLOAD_BYTES`:
+  ```json
+  { "detail": "Event payload exceeds configured size limit" }
+  ```
+
 ### Event inspection and replay
 
 | Method | Endpoint | Purpose |
