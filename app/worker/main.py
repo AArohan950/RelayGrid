@@ -23,7 +23,7 @@ from app.metrics import (
     DELIVERY_ATTEMPTS_TOTAL,
     DELIVERY_DURATION_SECONDS,
     WORKER_EVENTS_CLAIMED_TOTAL,
-    WORKER_POLL_ERRORS_TOTAL,
+    WORKER_DELIVERY_ERRORS_TOTAL,
     metrics_enabled,
 )
 
@@ -277,7 +277,7 @@ def run_worker() -> None:
                             future.result()
                         except Exception:
                             if metrics_enabled():
-                                WORKER_POLL_ERRORS_TOTAL.inc()
+                                WORKER_DELIVERY_ERRORS_TOTAL.inc()
                             logger.exception("delivery_worker_error")
                     if not claimed:
                         stopping.wait(POLL_INTERVAL)

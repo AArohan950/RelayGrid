@@ -2,15 +2,13 @@
 
 **Reliable webhook delivery infrastructure for modern applications.**
 
-RelayGrid is an open-source webhook delivery infrastructure project designed to help applications reliably send, process, and track webhook events.
-
-It provides persistent event storage, asynchronous delivery, delivery status tracking, and a foundation for retry handling and distributed worker processing.
+RelayGrid is an open-source webhook delivery service for accepting, persisting, asynchronously delivering, and inspecting webhook events. The backend is a working API and worker; the Next.js dashboard is partly integrated and partly a prototype.
 
 ## Live Demo
 
 **[Open RelayGrid Dashboard](https://relaygrid-frontend.vercel.app/)**
 
-The frontend prototype is publicly accessible. It currently uses sample data and simulated interactions. Backend integration for dashboard features is in progress.
+The dashboard is publicly accessible. Its Events view uses the API; several other views still use sample data and simulated interactions.
 
 ![RelayGrid Dashboard](frontend/public/relaygrid-dashboard.png)
 
@@ -21,14 +19,15 @@ The frontend prototype is publicly accessible. It currently uses sample data and
 
 Webhook delivery is not always reliable. Receiving endpoints can become unavailable, networks can fail, and requests can time out.
 
-RelayGrid aims to address these challenges through:
+RelayGrid currently addresses these challenges through:
 
 - Durable event persistence.
 - Asynchronous webhook delivery.
 - Delivery status tracking.
 - Retry scheduling.
-- Concurrent event processing.
+- Concurrent event processing with PostgreSQL row locks and worker leases.
 - Event listing, delivery attempt history, inspection, and replay.
+- Idempotent event ingestion and structured API/worker logs.
 
 ## Architecture
 
@@ -72,13 +71,14 @@ RelayGrid aims to address these challenges through:
 
 ## Current Features
 
-- Event ingestion through REST API.
-- PostgreSQL-backed event persistence.
-- JSONB payload storage.
-- Background webhook delivery.
-- Delivery attempt tracking.
-- Basic exponential retry scheduling.
-- Concurrent event claiming using PostgreSQL row locks.
+- REST event ingestion, validation, optional single-key API authentication, and idempotency.
+- PostgreSQL event persistence with JSONB payloads.
+- Background delivery to one configured webhook URL, with persisted attempt history.
+- Retry scheduling, dead-letter status, processing leases, and concurrent worker claims.
+- Event listing, detail/attempt inspection, and replay endpoints.
+- Health and readiness endpoints, request IDs, structured logs, and generated OpenAPI docs.
+
+Tenant isolation, persisted destination management, and delivery metrics are planned or under development; see [ROADMAP.md](ROADMAP.md). Optional OpenTelemetry tracing is implemented (see [Tracing](#tracing)). Delivery is at least once, not exactly once.
 
 ## API
 
@@ -397,51 +397,12 @@ new event does not reuse the original event's idempotency key, and the
 original event is left unchanged. An unknown id returns `404` with
 `{"detail": "Event not found"}`.
 
-## Observability and Metrics
-
-RelayGrid exposes Prometheus-compatible text metrics (`text/plain; version=0.0.4`) from both processes so operators can monitor ingestion, HTTP latency, and webhook delivery without adding high-cardinality labels.
-
-### Scrape Targets
-
-| Process | Default Local URL | Container Address | Configuration |
-|---|---|---|---|
-| API (`app.receiver.main`) | `http://127.0.0.1:8001/metrics` | `http://api:8000/metrics` | `METRICS_ENABLED` (`true` by default; `false` returns `404`) |
-| Worker (`app.worker.main`) | `http://127.0.0.1:9000/metrics` | `http://worker:9000/metrics` | `METRICS_ENABLED`, `WORKER_METRICS_HOST` (`127.0.0.1` local, `0.0.0.0` in Compose), `WORKER_METRICS_PORT` (`9000` by default; `0` disables the server) |
-
-`/metrics` is unauthenticated like `/health` and `/ready` so Prometheus can scrape it directly.
-
-Example `prometheus.yml` scrape configuration:
-
-```yaml
-scrape_configs:
-  - job_name: relaygrid-api
-    static_configs:
-      - targets: ["127.0.0.1:8001"] # or ["api:8000"] inside Docker Compose
-  - job_name: relaygrid-worker
-    static_configs:
-      - targets: ["127.0.0.1:9000"] # or ["worker:9000"] inside Docker Compose
-```
-
-### Exposed Metrics
-
-All labels are strictly bounded. Event IDs, request IDs, destination URLs, payloads, and `event_type` values are never emitted as labels.
-
-| Metric | Type | Unit | Labels | Description |
-|---|---|---|---|---|
-| `relaygrid_events_ingested_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `rejected`, `error`) | Event ingestion requests by outcome |
-| `relaygrid_events_replayed_total` | Counter | events | `outcome` (`accepted`, `not_found`) | Event replay requests by outcome |
-| `relaygrid_http_requests_total` | Counter | requests | `method`, `route`, `status_code` | Total API HTTP requests using FastAPI route templates (`unmatched` for unknown paths) |
-| `relaygrid_http_request_duration_seconds` | Histogram | seconds | `method`, `route` | API HTTP request latency |
-| `relaygrid_worker_events_claimed_total` | Counter | events | `claim_type` (`fresh`, `reclaimed`) | Events claimed by the worker for delivery |
-| `relaygrid_delivery_attempts_total` | Counter | attempts | `outcome` (`delivered`, `retry_scheduled`, `failed`, `interrupted`) | Delivery attempts by outcome |
-| `relaygrid_delivery_duration_seconds` | Histogram | seconds | `outcome` (`delivered`, `retry_scheduled`, `failed`) | Outbound webhook delivery latency |
-| `relaygrid_worker_poll_errors_total` | Counter | errors | — | Unexpected exceptions in the worker delivery loop |
-
-## Getting Started
+## Local development
 
 ### Prerequisites
 
 - Python 3.12+
+- Node.js 22 and npm
 - Docker and Docker Compose
 - Git
 
@@ -462,6 +423,24 @@ Set a local PostgreSQL password in `.env`. Local processes use `DATABASE_URL`;
 Compose builds its internal connection from the database settings and
 `POSTGRES_PASSWORD`. `DELIVERY_URL` selects the worker's single delivery
 target. Destination registration and fan-out are not implemented yet.
+
+| Variable | Default | Used by |
+|---|---|---|
+| `POSTGRES_PASSWORD` | (set in `.env`) | Compose PostgreSQL/API/worker |
+| `DATABASE_URL` | local PostgreSQL URL in `.env.example` | Local API/worker processes |
+| `RELAYGRID_API_KEY` | unset (no auth) | API: single-key `X-API-Key` check on `/v1` |
+| `RELAYGRID_CORS_ORIGINS` | `http://localhost:3000` | API browser origins (comma-separated) |
+| `MAX_EVENT_PAYLOAD_BYTES` | `1048576` | API ingestion size limit |
+| `DELIVERY_URL` | `http://127.0.0.1:8001/webhooks/test` | Worker single delivery target |
+| `DELIVERY_TIMEOUT_SECONDS` | `10` | Worker HTTP timeout |
+| `PROCESSING_LEASE_SECONDS` | `60` | Worker claim lease |
+| `MAX_DELIVERY_ATTEMPTS` | `5` | Worker retry cap |
+| `WORKER_BATCH_SIZE` / `WORKER_CONCURRENCY` / `WORKER_POLL_INTERVAL` | `10` / `4` / `2` | Worker claiming and polling |
+| `RETRY_BACKOFF_BASE_SECONDS` / `RETRY_BACKOFF_MAX_SECONDS` | `2` / `300` | Worker retry backoff |
+| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` / `DB_POOL_RECYCLE_SECONDS` | `5` / `10` / `1800` | SQLAlchemy pool |
+| `LOG_LEVEL` | `INFO` | API and worker structured logs |
+
+Tracing variables (`OTEL_*`) are documented under [Tracing](#tracing). Metrics variables (`METRICS_ENABLED`, `WORKER_METRICS_*`) are documented under [Observability and Metrics](#observability-and-metrics).
 
 ### Install dependencies
 
@@ -514,20 +493,48 @@ pytest
 This runs on SQLite and skips the tests that need PostgreSQL. They cover the
 migration, row locks, and requests at the same time. See
 [CONTRIBUTING.md](CONTRIBUTING.md#tests) for how to run them.
+### Start the frontend
+
+In another terminal:
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+Open <http://localhost:3000>. The local API is available at `http://127.0.0.1:8001`.
+
+Check API and database health with:
+
+```bash
+curl -fsS http://127.0.0.1:8001/health
+curl -fsS http://127.0.0.1:8001/ready
+```
+
+### Run checks
+
+From the repository root:
+
+```bash
+ruff check app tests
+pytest
+```
+
+The default test suite runs with SQLite. Tests marked `postgres` are skipped unless `TEST_DATABASE_URL` is set; see [CONTRIBUTING.md](CONTRIBUTING.md#tests) for PostgreSQL-backed checks.
+
+For frontend checks, from `frontend/`:
+
+```bash
+npm ci
+npm run lint
+npx tsc --noEmit
+npm run build
+```
 
 ## Roadmap
 
-- [ ] Worker crash recovery and processing leases.
-- [ ] Comprehensive retry and dead-letter handling.
-- [ ] Idempotency and duplicate event prevention.
-- [ ] Multi-tenant isolation and API authentication.
-- [ ] Configurable webhook destinations.
-- [ ] Delivery history and event replay.
-- [ ] Automated test suite.
-- [ ] GitHub Actions CI.
-- [x] Next.js monitoring dashboard prototype.
-- [ ] Integrate dashboard with backend APIs.
-- [ ] Metrics and distributed tracing.
+The maintained list of completed and planned work is in [ROADMAP.md](ROADMAP.md). The roadmap is not a guarantee that a listed feature is already available.
 
 ## Delivery Semantics
 
@@ -590,9 +597,49 @@ as local processes, start only `jaeger` with that profile, and set the endpoint 
 - **If the collector is down,** spans are dropped and the log says so. Events are
   accepted and delivered as before.
 
+## Observability and Metrics
+
+RelayGrid exposes Prometheus-compatible text metrics (`text/plain; version=0.0.4`) from both processes so operators can monitor ingestion, HTTP latency, and webhook delivery without adding high-cardinality labels.
+
+### Scrape Targets
+
+| Process | Default Local URL | Container Address | Configuration |
+|---|---|---|---|
+| API (`app.receiver.main`) | `http://127.0.0.1:8001/metrics` | `http://api:8000/metrics` | `METRICS_ENABLED` (`true` by default; `false` returns `404`) |
+| Worker (`app.worker.main`) | `http://127.0.0.1:9000/metrics` | `http://worker:9000/metrics` | `METRICS_ENABLED`, `WORKER_METRICS_HOST` (`127.0.0.1` local, `0.0.0.0` in Compose), `WORKER_METRICS_PORT` (`9000` by default; `0` disables the server) |
+
+Both `/metrics` endpoints are unauthenticated, including when `RELAYGRID_API_KEY` protects the API routes. Expose them only on trusted or internal networks; the Compose host bindings default to loopback, while the worker endpoint is also reachable by containers on the Compose network. Restrict access with network policy, firewall rules, or a private scrape network when deploying outside this local setup.
+
+Example `prometheus.yml` scrape configuration:
+
+```yaml
+scrape_configs:
+  - job_name: relaygrid-api
+    static_configs:
+      - targets: ["127.0.0.1:8001"] # or ["api:8000"] inside Docker Compose
+  - job_name: relaygrid-worker
+    static_configs:
+      - targets: ["127.0.0.1:9000"] # or ["worker:9000"] inside Docker Compose
+```
+
+### Exposed Metrics
+
+All labels are strictly bounded. Event IDs, request IDs, destination URLs, payloads, and `event_type` values are never emitted as labels.
+
+| Metric | Type | Unit | Labels | Description |
+|---|---|---|---|---|
+| `relaygrid_events_ingested_total` | Counter | events | `outcome` (`accepted`, `duplicate`, `rejected`, `error`) | Event ingestion requests by outcome |
+| `relaygrid_events_replayed_total` | Counter | events | `outcome` (`accepted`, `not_found`) | Event replay requests by outcome |
+| `relaygrid_http_requests_total` | Counter | requests | `method`, `route`, `status_code` | Total API HTTP requests using FastAPI route templates (`unmatched` for unknown paths) |
+| `relaygrid_http_request_duration_seconds` | Histogram | seconds | `method`, `route` | API HTTP request latency |
+| `relaygrid_worker_events_claimed_total` | Counter | events | `claim_type` (`fresh`, `reclaimed`) | Events claimed by the worker for delivery |
+| `relaygrid_delivery_attempts_total` | Counter | attempts | `outcome` (`delivered`, `retry_scheduled`, `failed`, `interrupted`) | Delivery attempts by outcome |
+| `relaygrid_delivery_duration_seconds` | Histogram | seconds | `outcome` (`delivered`, `retry_scheduled`, `failed`) | Outbound webhook delivery latency |
+| `relaygrid_worker_delivery_errors_total` | Counter | errors | — | Unexpected exceptions raised by worker delivery tasks |
+
 ## Contributing
 
-Contributions, bug reports, and suggestions are welcome. See `CONTRIBUTING.md` for contribution guidelines.
+Contributions, bug reports, and suggestions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks, and the contribution workflow. Browse [open GitHub issues](https://github.com/Raizeo/RelayGrid/issues) to find work or report a problem.
 
 ## License
 

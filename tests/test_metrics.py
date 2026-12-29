@@ -31,11 +31,14 @@ def client(database, monkeypatch):
 
 
 def test_metrics_endpoint_exposes_prometheus_text_and_respects_toggle(client, monkeypatch):
+    monkeypatch.setenv("RELAYGRID_API_KEY", "metrics-test-api-key")
     response = client.get("/metrics")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain")
     assert "# HELP relaygrid_events_ingested_total" in response.text
     assert "# TYPE relaygrid_delivery_attempts_total counter" in response.text
+    assert "# HELP relaygrid_worker_delivery_errors_total" in response.text
+    assert "relaygrid_worker_poll_errors_total" not in response.text
 
     monkeypatch.setenv("METRICS_ENABLED", "false")
     disabled = client.get("/metrics")
@@ -158,6 +161,53 @@ def test_worker_lease_reclaim_records_interrupted_and_reclaimed_metrics(database
     assert len(claimed) == 1
     assert sample_value("relaygrid_delivery_attempts_total", {"outcome": "interrupted"}) == before_interrupted + 1
     assert sample_value("relaygrid_worker_events_claimed_total", {"claim_type": "reclaimed"}) == before_reclaimed + 1
+
+
+def test_worker_delivery_task_exception_increments_delivery_errors(monkeypatch):
+    monkeypatch.delenv("METRICS_ENABLED", raising=False)
+    monkeypatch.setattr(worker, "start_worker_metrics_server", lambda: None)
+    monkeypatch.setattr(worker.telemetry, "instrument_client", lambda client: None)
+    monkeypatch.setattr(worker, "claim_events", lambda **kwargs: [("event", "attempt")])
+    before = sample_value("relaygrid_worker_delivery_errors_total")
+    worker.stopping.clear()
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FailedFuture:
+        def result(self):
+            worker.stopping.set()
+            raise RuntimeError("delivery task failed")
+
+    class FakePool:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def submit(self, *args):
+            return FailedFuture()
+
+    monkeypatch.setattr(worker.httpx, "Client", FakeClient)
+    monkeypatch.setattr(worker, "ThreadPoolExecutor", FakePool)
+    monkeypatch.setattr(worker, "as_completed", lambda futures: futures)
+    try:
+        worker.run_worker()
+    finally:
+        worker.stopping.clear()
+
+    assert sample_value("relaygrid_worker_delivery_errors_total") == before + 1
 
 
 def test_worker_metrics_server_serves_and_stops_cleanly(monkeypatch):

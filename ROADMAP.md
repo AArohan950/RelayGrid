@@ -27,7 +27,7 @@ evolution of the project.
 ## Phase 3 — Multi-Tenant Infrastructure
 
 - [ ] Tenant management
-- [ ] API key authentication
+- [x] Single-key API key authentication (`RELAYGRID_API_KEY`); tenant-scoped keys are not implemented
 - [ ] Configurable webhook destinations
 - [ ] Tenant-level delivery isolation
 - [ ] Rate limiting
@@ -44,7 +44,7 @@ evolution of the project.
 
 ## Phase 5 — Developer Experience
 
-- [ ] Next.js management dashboard
+- [ ] Next.js management dashboard (partly integrated: Events uses the API, other views still use sample data)
 - [ ] Event explorer
 - [ ] Delivery attempt inspection
 - [ ] Destination management interface
@@ -54,8 +54,8 @@ evolution of the project.
 ## Phase 6 — Release Readiness
 
 - [ ] Comprehensive automated test coverage
-- [ ] Automated CI checks
-- [ ] Dockerized API and worker services
+- [x] Automated CI checks
+- [x] Dockerized API and worker services (`compose.yaml`)
 - [ ] Performance and load testing
 - [ ] Security review
 - [ ] Versioned release documentation

@@ -54,9 +54,9 @@ DELIVERY_DURATION_SECONDS = Histogram(
     buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
 )
 
-WORKER_POLL_ERRORS_TOTAL = Counter(
-    "relaygrid_worker_poll_errors_total",
-    "Total number of unexpected errors in the worker delivery loop.",
+WORKER_DELIVERY_ERRORS_TOTAL = Counter(
+    "relaygrid_worker_delivery_errors_total",
+    "Total number of unexpected errors while processing worker delivery tasks.",
 )
 
 
