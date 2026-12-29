@@ -22,7 +22,7 @@ evolution of the project.
 - [x] Event replay
 - [x] Idempotency and duplicate event prevention
 - [x] Delivery timeout and failure handling
-- [ ] Integration and concurrency tests
+- [x] Integration and concurrency tests
 
 ## Phase 3 — Multi-Tenant Infrastructure
 
