@@ -2,15 +2,13 @@
 
 **Reliable webhook delivery infrastructure for modern applications.**
 
-RelayGrid is an open-source webhook delivery infrastructure project designed to help applications reliably send, process, and track webhook events.
-
-It provides persistent event storage, asynchronous delivery, delivery status tracking, and a foundation for retry handling and distributed worker processing.
+RelayGrid is an open-source webhook delivery service for accepting, persisting, asynchronously delivering, and inspecting webhook events. The backend is a working API and worker; the Next.js dashboard is partly integrated and partly a prototype.
 
 ## Live Demo
 
 **[Open RelayGrid Dashboard](https://relaygrid-frontend.vercel.app/)**
 
-The frontend prototype is publicly accessible. It currently uses sample data and simulated interactions. Backend integration for dashboard features is in progress.
+The dashboard is publicly accessible. Its Events view uses the API; several other views still use sample data and simulated interactions.
 
 ![RelayGrid Dashboard](frontend/public/relaygrid-dashboard.png)
 
@@ -21,14 +19,15 @@ The frontend prototype is publicly accessible. It currently uses sample data and
 
 Webhook delivery is not always reliable. Receiving endpoints can become unavailable, networks can fail, and requests can time out.
 
-RelayGrid aims to address these challenges through:
+RelayGrid currently addresses these challenges through:
 
 - Durable event persistence.
 - Asynchronous webhook delivery.
 - Delivery status tracking.
 - Retry scheduling.
-- Concurrent event processing.
+- Concurrent event processing with PostgreSQL row locks and worker leases.
 - Event listing, delivery attempt history, inspection, and replay.
+- Idempotent event ingestion and structured API/worker logs.
 
 ## Architecture
 
@@ -72,13 +71,14 @@ RelayGrid aims to address these challenges through:
 
 ## Current Features
 
-- Event ingestion through REST API.
-- PostgreSQL-backed event persistence.
-- JSONB payload storage.
-- Background webhook delivery.
-- Delivery attempt tracking.
-- Basic exponential retry scheduling.
-- Concurrent event claiming using PostgreSQL row locks.
+- REST event ingestion, validation, optional single-key API authentication, and idempotency.
+- PostgreSQL event persistence with JSONB payloads.
+- Background delivery to one configured webhook URL, with persisted attempt history.
+- Retry scheduling, dead-letter status, processing leases, and concurrent worker claims.
+- Event listing, detail/attempt inspection, and replay endpoints.
+- Health and readiness endpoints, request IDs, structured logs, and generated OpenAPI docs.
+
+Tenant isolation, persisted destination management, metrics, and distributed tracing are planned or under development; see [ROADMAP.md](ROADMAP.md). Delivery is at least once, not exactly once.
 
 ## API
 
@@ -397,11 +397,12 @@ new event does not reuse the original event's idempotency key, and the
 original event is left unchanged. An unknown id returns `404` with
 `{"detail": "Event not found"}`.
 
-## Getting Started
+## Local development
 
 ### Prerequisites
 
 - Python 3.12+
+- Node.js 22 and npm
 - Docker and Docker Compose
 - Git
 
@@ -474,20 +475,48 @@ pytest
 This runs on SQLite and skips the tests that need PostgreSQL. They cover the
 migration, row locks, and requests at the same time. See
 [CONTRIBUTING.md](CONTRIBUTING.md#tests) for how to run them.
+### Start the frontend
+
+In another terminal:
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+Open <http://localhost:3000>. The local API is available at `http://127.0.0.1:8001`.
+
+Check API and database health with:
+
+```bash
+curl -fsS http://127.0.0.1:8001/health
+curl -fsS http://127.0.0.1:8001/ready
+```
+
+### Run checks
+
+From the repository root:
+
+```bash
+ruff check app tests
+pytest
+```
+
+The default test suite runs with SQLite. Tests marked `postgres` are skipped unless `TEST_DATABASE_URL` is set; see [CONTRIBUTING.md](CONTRIBUTING.md#tests) for PostgreSQL-backed checks.
+
+For frontend checks, from `frontend/`:
+
+```bash
+npm ci
+npm run lint
+npx tsc --noEmit
+npm run build
+```
 
 ## Roadmap
 
-- [ ] Worker crash recovery and processing leases.
-- [ ] Comprehensive retry and dead-letter handling.
-- [ ] Idempotency and duplicate event prevention.
-- [ ] Multi-tenant isolation and API authentication.
-- [ ] Configurable webhook destinations.
-- [ ] Delivery history and event replay.
-- [ ] Automated test suite.
-- [ ] GitHub Actions CI.
-- [x] Next.js monitoring dashboard prototype.
-- [ ] Integrate dashboard with backend APIs.
-- [ ] Metrics and distributed tracing.
+The maintained list of completed and planned work is in [ROADMAP.md](ROADMAP.md). The roadmap is not a guarantee that a listed feature is already available.
 
 ## Delivery Semantics
 
@@ -552,7 +581,7 @@ as local processes, start only `jaeger` with that profile, and set the endpoint 
 
 ## Contributing
 
-Contributions, bug reports, and suggestions are welcome. See `CONTRIBUTING.md` for contribution guidelines.
+Contributions, bug reports, and suggestions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks, and the contribution workflow. Browse [open GitHub issues](https://github.com/Raizeo/RelayGrid/issues) to find work or report a problem.
 
 ## License
 

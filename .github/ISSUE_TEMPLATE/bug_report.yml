@@ -1,37 +1,66 @@
 name: Bug report
 description: Report a reproducible problem in RelayGrid.
 title: "[BUG] "
-labels: ["bug"]
+labels: [bug]
 body:
+  - type: markdown
+    attributes:
+      value: >-
+        Before opening a report, check whether the issue is already filed.
+        Remove secrets and private event data from anything you share.
   - type: textarea
     id: description
     attributes:
       label: Bug description
-      description: Clearly describe the problem.
+      description: What is failing and where did you encounter it?
+      placeholder: A clear description of the problem.
     validations:
       required: true
-
   - type: textarea
     id: reproduction
     attributes:
       label: Steps to reproduce
-      description: Provide the steps needed to reproduce the issue.
+      description: Include the commands, requests, or UI actions needed to reproduce it.
       placeholder: |
         1. Start RelayGrid
         2. Submit an event
         3. Observe the error
     validations:
       required: true
-
   - type: textarea
     id: expected
     attributes:
       label: Expected behaviour
+      description: What did you expect to happen?
     validations:
       required: true
-
   - type: textarea
-    id: logs
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: What happened instead? Include any status code or visible error.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python or Node version, browser, and whether you used Docker Compose.
+      placeholder: e.g. Ubuntu 24.04, Python 3.12, Docker Compose
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
     attributes:
       label: Logs or screenshots
-      description: Remove secrets and sensitive information before sharing.
+      description: Add relevant output or screenshots. Redact tokens, passwords, and sensitive payloads.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional information
+      description: Anything else that may help reproduce or diagnose the problem.
+    validations:
+      required: false
