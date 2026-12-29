@@ -1,25 +1,45 @@
 name: Feature request
 description: Suggest an improvement or new capability.
 title: "[FEATURE] "
-labels: ["enhancement"]
+labels: [enhancement]
 body:
+  - type: markdown
+    attributes:
+      value: >-
+        Check the roadmap and open issues first. Describe the problem and
+        desired outcome; implementation details can be discussed together.
   - type: textarea
     id: problem
     attributes:
-      label: Problem statement
-      description: What problem would this feature solve?
+      label: Problem being solved
+      description: Who is affected, and what are they trying to do?
     validations:
       required: true
-
   - type: textarea
     id: proposal
     attributes:
       label: Proposed solution
-      description: Describe your suggested implementation.
+      description: Describe a possible solution or the outcome you would like.
     validations:
       required: true
-
+  - type: textarea
+    id: benefits
+    attributes:
+      label: Expected benefits
+      description: How would this improve RelayGrid for users or contributors?
+    validations:
+      required: true
   - type: textarea
     id: alternatives
     attributes:
       label: Alternatives considered
+      description: Describe other approaches or workarounds you considered.
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Add examples, diagrams, or other useful details.
+    validations:
+      required: false
