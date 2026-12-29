@@ -38,9 +38,9 @@ evolution of the project.
 - [ ] Delivery metrics
 - [x] Structured logging
 - [x] Health and readiness checks
-- [ ] OpenTelemetry integration
+- [x] OpenTelemetry integration
 - [ ] Prometheus metrics
-- [ ] Distributed tracing
+- [x] Distributed tracing
 
 ## Phase 5 — Developer Experience
 

@@ -507,6 +507,49 @@ The worker supports bounded concurrent deliveries through
 `WORKER_CONCURRENCY` (default `4`). Each claimed row is locked and committed
 before any outbound network request begins.
 
+## Tracing
+
+RelayGrid can send OpenTelemetry traces. One trace shows the request that created
+an event, the worker that claimed it, and every delivery attempt, even hours later:
+
+```text
+POST /v1/events          the request, in relaygrid-api
+└─ relaygrid.accept      the event is stored
+   ├─ relaygrid.claim    a worker takes it, in relaygrid-worker
+   └─ relaygrid.deliver  one attempt, with its number and outcome
+      └─ POST            the request to the destination
+```
+
+Tracing is off until an endpoint is set. Without one there are no spans, and no
+trace data in the database or in outbound requests. To try it with Jaeger:
+
+```bash
+OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 docker compose --profile tracing up --build -d
+```
+
+Then send an event and open <http://127.0.0.1:16686>. For the API and the worker
+as local processes, start only `jaeger` with that profile, and set the endpoint in
+`.env` to `http://127.0.0.1:4318`.
+
+| Variable | Meaning |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Address of a collector that takes OTLP over HTTP. Turns tracing on |
+| `OTEL_EXPORTER_OTLP_HEADERS` | Headers for the collector, such as an access token |
+| `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | `parentbased_traceidratio` and `0.1` keep a tenth of the traces. The API decides, and the worker follows |
+| `OTEL_SERVICE_NAME` | A name instead of `relaygrid-api` or `relaygrid-worker` |
+| `OTEL_SDK_DISABLED` | `true` turns tracing off |
+
+- **Trace context** is the standard W3C `traceparent` header. The API continues the
+  trace of a caller that sends one, and the worker sends one to the destination.
+  It is stored with the event in `events.traceparent`. `tracestate` and `baggage`
+  are not stored or sent on. `X-Request-ID` is not a trace ID and works as before.
+  A replay starts a trace of its own, with a link to the original event.
+- **Private data** stays in RelayGrid. Only the attributes listed in
+  `app/telemetry.py` are exported: no payloads, event types, keys, URLs, queries or
+  error messages. The ID of the event is exported, so you can find its trace.
+- **If the collector is down,** spans are dropped and the log says so. Events are
+  accepted and delivered as before.
+
 ## Contributing
 
 Contributions, bug reports, and suggestions are welcome. See `CONTRIBUTING.md` for contribution guidelines.

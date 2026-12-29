@@ -2,25 +2,12 @@ from uuid import UUID
 
 import pytest
 from fastapi import HTTPException, Response
-from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request
 
 from app.receiver import main as receiver
 from app.db.models import Event
-
-
-@pytest.fixture
-def client(database, monkeypatch):
-    def get_test_db():
-        with database() as db:
-            yield db
-
-    monkeypatch.delenv("RELAYGRID_API_KEY", raising=False)
-    monkeypatch.setitem(receiver.app.dependency_overrides, receiver.get_db, get_test_db)
-    with TestClient(receiver.app) as test_client:
-        yield test_client
 
 
 @pytest.mark.parametrize("request_id", ["a", "Z9._:-" + "a" * 58])
