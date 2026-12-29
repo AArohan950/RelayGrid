@@ -34,6 +34,7 @@ WORKER_CONCURRENCY = max(1, int(os.getenv("WORKER_CONCURRENCY", "4")))
 MAX_ATTEMPTS = max(1, int(os.getenv("MAX_DELIVERY_ATTEMPTS", "5")))
 POLL_INTERVAL = max(0.1, float(os.getenv("WORKER_POLL_INTERVAL", "2")))
 DELIVERY_TIMEOUT = max(0.1, float(os.getenv("DELIVERY_TIMEOUT_SECONDS", "10")))
+DELIVERY_MAX_RESPONSE_BYTES = max(0, int(os.getenv("DELIVERY_MAX_RESPONSE_BYTES", "65536")))
 PROCESSING_LEASE = max(DELIVERY_TIMEOUT + 1, float(os.getenv("PROCESSING_LEASE_SECONDS", "60")))
 BACKOFF_BASE = max(0.1, float(os.getenv("RETRY_BACKOFF_BASE_SECONDS", "2")))
 BACKOFF_MAX = max(BACKOFF_BASE, float(os.getenv("RETRY_BACKOFF_MAX_SECONDS", "300")))
@@ -174,6 +175,22 @@ def deliver_event(event_id: UUID, attempt_id: UUID, client: httpx.Client | None 
                 span.set_status(StatusCode.ERROR)
 
 
+def _drain_response(response: httpx.Response, max_bytes: int) -> None:
+    """Drain at most max_bytes from a streaming response without buffering it."""
+    if max_bytes <= 0:
+        return
+    drained = 0
+    chunk_size = min(8192, max_bytes)
+    try:
+        for chunk in response.iter_raw(chunk_size=chunk_size):
+            drained += len(chunk)
+            if drained >= max_bytes:
+                break
+    except (httpx.RequestError, httpx.StreamError):
+        # Status was already captured; exiting the stream context closes the response.
+        return
+
+
 def send_and_record(
     envelope: dict[str, Any], event_id: UUID, attempt_id: UUID, client: httpx.Client | None
 ) -> str | None:
@@ -186,13 +203,14 @@ def send_and_record(
     retryable = True
 
     try:
-        response = client.post(DELIVERY_URL, json=envelope)
-        response_status = response.status_code
-        if 200 <= response.status_code < 300:
-            retryable = False
-        else:
-            error = f"Destination returned HTTP {response.status_code}"
-            retryable = response.status_code in (408, 425, 429) or response.status_code >= 500
+        with client.stream("POST", DELIVERY_URL, json=envelope) as response:
+            response_status = response.status_code
+            if 200 <= response.status_code < 300:
+                retryable = False
+            else:
+                error = f"Destination returned HTTP {response.status_code}"
+                retryable = response.status_code in (408, 425, 429) or response.status_code >= 500
+            _drain_response(response, DELIVERY_MAX_RESPONSE_BYTES)
     except httpx.RequestError as exc:
         error = f"{type(exc).__name__}: {exc}"
         retryable = True

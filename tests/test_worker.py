@@ -1,7 +1,9 @@
 from datetime import datetime, timedelta, timezone
+import logging
 from random import Random
 
 import httpx
+import pytest
 from sqlalchemy import select
 
 from app.db.models import DeliveryAttempt, Event
@@ -151,3 +153,181 @@ def test_connection_error_is_recorded_as_retryable(database, monkeypatch):
         attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
         assert event.status == "retry_scheduled"
         assert "ConnectError" in attempt.error
+
+
+class TrackingStream(httpx.SyncByteStream):
+    def __init__(self, chunks, error_after=None):
+        self._chunks = list(chunks)
+        self._error_after = error_after
+        self.bytes_yielded = 0
+        self.exhausted = False
+        self.closed = False
+
+    def __iter__(self):
+        for index, chunk in enumerate(self._chunks):
+            if self._error_after is not None and index >= self._error_after[0]:
+                raise self._error_after[1]
+            self.bytes_yielded += len(chunk)
+            yield chunk
+        self.exhausted = True
+
+    def close(self):
+        self.closed = True
+
+
+def test_streaming_oversized_response_is_delivered_without_full_read(database, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "DELIVERY_MAX_RESPONSE_BYTES", 1024)
+    event_id = make_event(database)
+    claimed = worker.claim_events()
+
+    stream = TrackingStream([b"x" * 1024 for _ in range(100)])
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
+    with httpx.Client(transport=transport) as client:
+        worker.deliver_event(*claimed[0], client=client)
+
+    assert stream.closed is True
+    assert stream.exhausted is False
+    assert stream.bytes_yielded == 1024
+
+    with database() as db:
+        event = db.get(Event, event_id)
+        attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
+        assert event.status == "delivered"
+        assert event.delivered_at is not None
+        assert attempt.status == "delivered"
+        assert attempt.response_status == 200
+        assert attempt.duration_ms is not None
+        assert attempt.error is None
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_status"),
+    [
+        (200, "delivered"),
+        (204, "delivered"),
+        (302, "failed"),
+        (400, "failed"),
+        (408, "retry_scheduled"),
+        (425, "retry_scheduled"),
+        (429, "retry_scheduled"),
+        (503, "retry_scheduled"),
+    ],
+)
+def test_streaming_status_classification_and_stream_closure(database, monkeypatch, status_code, expected_status):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "DELIVERY_MAX_RESPONSE_BYTES", 512)
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
+    event_id = make_event(database)
+    claimed = worker.claim_events()
+
+    stream = TrackingStream([b"z" * 512 for _ in range(10)])
+    transport = httpx.MockTransport(lambda request: httpx.Response(status_code, stream=stream))
+    with httpx.Client(transport=transport) as client:
+        worker.deliver_event(*claimed[0], client=client)
+
+    assert stream.closed is True
+    assert stream.bytes_yielded <= 512
+    with database() as db:
+        event = db.get(Event, event_id)
+        attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
+        assert event.status == expected_status
+        assert attempt.status == expected_status
+        assert attempt.response_status == status_code
+
+
+def test_streaming_response_closed_when_drain_raises(database, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "DELIVERY_MAX_RESPONSE_BYTES", 4096)
+    event_id = make_event(database)
+    claimed = worker.claim_events()
+
+    stream = TrackingStream(
+        [b"ok-", b"slow"],
+        error_after=(1, httpx.ReadTimeout("slow body")),
+    )
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
+    with httpx.Client(transport=transport) as client:
+        worker.deliver_event(*claimed[0], client=client)
+
+    assert stream.closed is True
+    assert stream.exhausted is False
+    with database() as db:
+        event = db.get(Event, event_id)
+        attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
+        assert event.status == "delivered"
+        assert attempt.status == "delivered"
+        assert attempt.response_status == 200
+        assert attempt.error is None
+
+
+def test_slow_response_headers_timeout_is_retryable(database, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "MAX_ATTEMPTS", 3)
+    event_id = make_event(database)
+    claimed = worker.claim_events()
+
+    def timeout_handler(request):
+        raise httpx.ReadTimeout("timed out waiting for headers", request=request)
+
+    transport = httpx.MockTransport(timeout_handler)
+    with httpx.Client(transport=transport) as client:
+        worker.deliver_event(*claimed[0], client=client)
+
+    with database() as db:
+        event = db.get(Event, event_id)
+        attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
+        assert event.status == "retry_scheduled"
+        assert attempt.status == "retry_scheduled"
+        assert attempt.response_status is None
+        assert "ReadTimeout" in attempt.error
+
+
+def test_small_response_is_drained_for_reuse_and_oversized_closes_without_leak(database, monkeypatch):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "DELIVERY_MAX_RESPONSE_BYTES", 256)
+
+    small_stream = TrackingStream([b'{"ok":true}'])
+    oversized_stream = TrackingStream([b"a" * 256 for _ in range(5)])
+    followup_stream = TrackingStream([b'{"ok":true}'])
+    streams = iter([small_stream, oversized_stream, followup_stream])
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=next(streams)))
+    limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
+    with httpx.Client(transport=transport, limits=limits) as client:
+        for _ in range(3):
+            make_event(database)
+            claimed = worker.claim_events()
+            worker.deliver_event(*claimed[0], client=client)
+
+    assert small_stream.closed is True
+    assert small_stream.exhausted is True
+    assert oversized_stream.closed is True
+    assert oversized_stream.exhausted is False
+    assert oversized_stream.bytes_yielded == 256
+    assert followup_stream.closed is True
+    assert followup_stream.exhausted is True
+
+
+def test_response_body_is_never_logged_or_persisted(database, monkeypatch, caplog):
+    monkeypatch.setattr(worker, "DELIVERY_URL", "https://receiver.example/webhook")
+    monkeypatch.setattr(worker, "DELIVERY_MAX_RESPONSE_BYTES", 4096)
+    secret = "SECRET_RESPONSE_BODY_MARKER_12345"
+
+    with caplog.at_level(logging.DEBUG):
+        for status_code in (200, 500, 400):
+            event_id = make_event(database)
+            claimed = worker.claim_events()
+            transport = httpx.MockTransport(
+                lambda request, code=status_code: httpx.Response(code, content=secret.encode())
+            )
+            with httpx.Client(transport=transport) as client:
+                worker.deliver_event(*claimed[0], client=client)
+
+            with database() as db:
+                event = db.get(Event, event_id)
+                attempt = db.scalar(select(DeliveryAttempt).where(DeliveryAttempt.event_id == event_id))
+                assert secret not in (event.last_error or "")
+                assert secret not in (attempt.error or "")
+
+    assert secret not in caplog.text
