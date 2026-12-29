@@ -78,7 +78,7 @@ RelayGrid currently addresses these challenges through:
 - Event listing, detail/attempt inspection, and replay endpoints.
 - Health and readiness endpoints, request IDs, structured logs, and generated OpenAPI docs.
 
-Tenant isolation, persisted destination management, metrics, and distributed tracing are planned or under development; see [ROADMAP.md](ROADMAP.md). Delivery is at least once, not exactly once.
+Tenant isolation, persisted destination management, and delivery metrics are planned or under development; see [ROADMAP.md](ROADMAP.md). Optional OpenTelemetry tracing is implemented (see [Tracing](#tracing)). Delivery is at least once, not exactly once.
 
 ## API
 
@@ -423,6 +423,24 @@ Set a local PostgreSQL password in `.env`. Local processes use `DATABASE_URL`;
 Compose builds its internal connection from the database settings and
 `POSTGRES_PASSWORD`. `DELIVERY_URL` selects the worker's single delivery
 target. Destination registration and fan-out are not implemented yet.
+
+| Variable | Default | Used by |
+|---|---|---|
+| `POSTGRES_PASSWORD` | (set in `.env`) | Compose PostgreSQL/API/worker |
+| `DATABASE_URL` | local PostgreSQL URL in `.env.example` | Local API/worker processes |
+| `RELAYGRID_API_KEY` | unset (no auth) | API: single-key `X-API-Key` check on `/v1` |
+| `RELAYGRID_CORS_ORIGINS` | `http://localhost:3000` | API browser origins (comma-separated) |
+| `MAX_EVENT_PAYLOAD_BYTES` | `1048576` | API ingestion size limit |
+| `DELIVERY_URL` | `http://127.0.0.1:8001/webhooks/test` | Worker single delivery target |
+| `DELIVERY_TIMEOUT_SECONDS` | `10` | Worker HTTP timeout |
+| `PROCESSING_LEASE_SECONDS` | `60` | Worker claim lease |
+| `MAX_DELIVERY_ATTEMPTS` | `5` | Worker retry cap |
+| `WORKER_BATCH_SIZE` / `WORKER_CONCURRENCY` / `WORKER_POLL_INTERVAL` | `10` / `4` / `2` | Worker claiming and polling |
+| `RETRY_BACKOFF_BASE_SECONDS` / `RETRY_BACKOFF_MAX_SECONDS` | `2` / `300` | Worker retry backoff |
+| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` / `DB_POOL_RECYCLE_SECONDS` | `5` / `10` / `1800` | SQLAlchemy pool |
+| `LOG_LEVEL` | `INFO` | API and worker structured logs |
+
+Tracing variables (`OTEL_*`) are documented under [Tracing](#tracing).
 
 ### Install dependencies
 
