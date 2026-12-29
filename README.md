@@ -433,6 +433,7 @@ target. Destination registration and fan-out are not implemented yet.
 | `MAX_EVENT_PAYLOAD_BYTES` | `1048576` | API ingestion size limit |
 | `DELIVERY_URL` | `http://127.0.0.1:8001/webhooks/test` | Worker single delivery target |
 | `DELIVERY_TIMEOUT_SECONDS` | `10` | Worker HTTP timeout |
+| `DELIVERY_MAX_RESPONSE_BYTES` | `65536` | Worker response drain cap (bytes) |
 | `PROCESSING_LEASE_SECONDS` | `60` | Worker claim lease |
 | `MAX_DELIVERY_ATTEMPTS` | `5` | Worker retry cap |
 | `WORKER_BATCH_SIZE` / `WORKER_CONCURRENCY` / `WORKER_POLL_INTERVAL` | `10` / `4` / `2` | Worker claiming and polling |
